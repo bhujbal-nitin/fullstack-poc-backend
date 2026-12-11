@@ -16,6 +16,7 @@ import util from 'util';
 import axios from 'axios';
 import FormData from 'form-data';
 import cookieParser from 'cookie-parser';
+import crypto from 'crypto';
 
 
 dotenv.config();
@@ -267,7 +268,7 @@ const storage = multer.diskStorage({
     const baseName = path.basename(file.originalname, ext);
 
     const safeName = baseName.replace(/[^\w.-]/g, '_');
-    const uniqueName = `${safeName}_${Date.now()}${ext}`;
+    const uniqueName = `${safeName}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
 
     console.log('📄 Multer filename:', uniqueName);
     cb(null, uniqueName);
@@ -346,11 +347,16 @@ app.post('/poc/uploadKnowledgeMaterials', authenticateToken, upload.array('files
         formData.append('files', fs.createReadStream(file.path));
       });
 
+      const kbHeaders = formData.getHeaders();
+      if (process.env.KB_API_KEY) {
+        kbHeaders['x-api-key'] = process.env.KB_API_KEY;
+      }
+
       await axios.post(
         `${process.env.FINANCEBOT_URL}/poc/gitUploadKnowledgeMaterials`,
         formData,
         {
-          headers: formData.getHeaders()
+          headers: kbHeaders
         }
       );
 
@@ -384,11 +390,24 @@ app.post('/poc/uploadKnowledgeMaterials', authenticateToken, upload.array('files
       console.error('❌ Cleanup Error:', deleteErr.message);
     }
 
+    // ===============================
+    // ✅ STEP 4: Roll back DB rows if Git sync failed - never leave a
+    // record pointing at a file that doesn't exist anywhere
+    // ===============================
+    if (!gitSuccess) {
+      const failedIds = results.map(r => r.fileId);
+      await db.query(`DELETE FROM knowledge_materials WHERE id = ANY($1)`, [failedIds]);
+
+      return res.status(502).json({
+        success: false,
+        message: 'Upload failed: could not sync files to the knowledge base storage. Please try again.',
+        results: results.map(r => ({ ...r, success: false }))
+      });
+    }
+
     return res.json({
       success: true,
-      message: gitSuccess
-        ? 'Files saved, synced to Git, and cleaned locally.'
-        : 'Files saved to DB. Git sync failed but local files cleaned.',
+      message: 'Files saved, synced to Git, and cleaned locally.',
       results
     });
 
@@ -436,9 +455,10 @@ app.get('/poc/downloadKnowledgeMaterial/:fileId', authenticateToken, async (req,
     const db = req.app.locals.db;
 
     const result = await db.query(
-      `SELECT usecase_id, file_name 
-         FROM knowledge_materials 
-         WHERE id = $1`,
+      `SELECT usecase_id, file_name
+         FROM knowledge_materials
+         WHERE id = $1
+           AND status = 'active'`,
       [fileId]
     );
 
@@ -453,6 +473,11 @@ app.get('/poc/downloadKnowledgeMaterial/:fileId', authenticateToken, async (req,
 
     console.log(`⬇️ Requesting file from Git machine: ${file_name}`);
 
+    const kbHeaders = {};
+    if (process.env.KB_API_KEY) {
+      kbHeaders['x-api-key'] = process.env.KB_API_KEY;
+    }
+
     // Call Git Machine API
     const response = await axios.get(
       `${process.env.FINANCEBOT_URL}/poc/gitDownloadKnowledgeMaterial`,
@@ -461,7 +486,8 @@ app.get('/poc/downloadKnowledgeMaterial/:fileId', authenticateToken, async (req,
           usecaseId: usecase_id,
           fileName: file_name
         },
-        responseType: 'stream'
+        responseType: 'stream',
+        headers: kbHeaders
       }
     );
 
@@ -471,11 +497,22 @@ app.get('/poc/downloadKnowledgeMaterial/:fileId', authenticateToken, async (req,
       `attachment; filename="${file_name}"`
     );
 
+    // A stream error after headers are sent (e.g. connection dropped mid-transfer)
+    // is an 'error' event, not a promise rejection - without this handler it
+    // crashes the process instead of just failing this one request
+    response.data.on('error', (streamErr) => {
+      console.error('❌ Download stream error:', streamErr.message);
+      res.destroy(streamErr);
+    });
+
     // Pipe stream directly to client
     response.data.pipe(res);
 
   } catch (err) {
     console.error('❌ Download Error (DB Machine):', err.message);
+    if (res.headersSent) {
+      return res.destroy(err);
+    }
     return res.status(500).json({
       success: false,
       message: 'Download failed',
