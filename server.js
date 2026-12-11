@@ -304,9 +304,9 @@ app.post('/poc/uploadKnowledgeMaterials', authenticateToken, upload.array('files
     });
   }
 
-  try {
-    const results = [];
+  const results = [];
 
+  try {
     // ===============================
     // ✅ STEP 1: Save to DB
     // ===============================
@@ -433,6 +433,16 @@ app.post('/poc/uploadKnowledgeMaterials', authenticateToken, upload.array('files
 
       } catch (cleanupErr) {
         console.error('❌ Failure Cleanup Error:', cleanupErr.message);
+      }
+    }
+
+    // Roll back any DB rows already inserted in Step 1 before this failure
+    const insertedIds = results.map(r => r.fileId).filter(Boolean);
+    if (insertedIds.length) {
+      try {
+        await db.query(`DELETE FROM knowledge_materials WHERE id = ANY($1)`, [insertedIds]);
+      } catch (rollbackErr) {
+        console.error('❌ DB Rollback Error:', rollbackErr.message);
       }
     }
 
